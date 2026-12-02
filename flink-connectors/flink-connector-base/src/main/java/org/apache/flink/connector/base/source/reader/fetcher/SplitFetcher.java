@@ -35,9 +35,9 @@ import java.util.ArrayDeque;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -56,7 +56,9 @@ public class SplitFetcher<E, SplitT extends SourceSplit> implements Runnable {
     private final Deque<SplitFetcherTask> taskQueue = new ArrayDeque<>();
 
     // track the assigned splits so we can suspend the reader when there is no splits assigned.
-    private final Map<String, SplitT> assignedSplits = new HashMap<>();
+    // Only the fetcher thread modifies the map, but the thread calling the SplitFetcherManager
+    // reads it concurrently, e.g. in SplitFetcherManager#pauseOrResumeSplits.
+    private final Map<String, SplitT> assignedSplits = new ConcurrentHashMap<>();
     private final FutureCompletingBlockingQueue<RecordsWithSplitIds<E>> elementsQueue;
     private final SplitReader<E, SplitT> splitReader;
     private final Consumer<Throwable> errorHandler;
@@ -368,7 +370,9 @@ public class SplitFetcher<E, SplitT extends SourceSplit> implements Runnable {
     }
 
     /**
-     * Package private for unit test.
+     * Returns a live view of the splits assigned to this fetcher. The fetcher thread adds and
+     * removes splits while it runs, so callers on other threads may see a split shortly before or
+     * after the split reader does.
      *
      * @return the assigned splits.
      */

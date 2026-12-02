@@ -21,6 +21,7 @@ package org.apache.flink.connector.base.source.reader.fetcher;
 import org.apache.flink.api.common.JobID;
 import org.apache.flink.api.common.JobInfo;
 import org.apache.flink.api.common.JobInfoImpl;
+import org.apache.flink.api.common.time.Deadline;
 import org.apache.flink.api.connector.source.SourceSplit;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.connector.base.source.reader.RecordsBySplits;
@@ -56,7 +57,11 @@ import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.apache.flink.test.util.TestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -345,6 +350,67 @@ class SplitFetcherManagerTest {
         assertThat(fetcherManager.getRunningFetcher()).isNull();
     }
 
+    /**
+     * {@link SplitFetcherManager#pauseOrResumeSplits} resolves the split ids against the splits of
+     * a fetcher on the calling thread, while the fetcher thread registers newly added splits. A
+     * split that is already assigned must be found no matter what the fetcher thread is adding at
+     * that moment, otherwise the request is dropped and e.g. a paused split is never resumed.
+     */
+    @Test
+    void testPauseOrResumeSplitsFindsAssignedSplitsWhileSplitsAreAdded() throws Exception {
+        final int numAssignedSplits = 16;
+        final int numSplitsToAdd = 100_000;
+        // Bounds the tasks that pile up in the fetcher if its thread is not scheduled for a while.
+        final int maxNumResumeRequests = 100_000;
+        final List<TestingSourceSplit> assignedSplits =
+                createSplits("assigned-", numAssignedSplits);
+        final List<String> assignedSplitIds =
+                assignedSplits.stream()
+                        .map(TestingSourceSplit::splitId)
+                        .collect(Collectors.toList());
+
+        final PauseResumeCountingReader<Integer> reader = new PauseResumeCountingReader<>();
+        final SingleThreadFetcherManager<Integer, TestingSourceSplit> fetcherManager =
+                new SingleThreadFetcherManager<>(() -> reader, new Configuration());
+        try {
+            fetcherManager.addSplits(assignedSplits);
+            waitUntil(
+                    () -> reader.numAddedSplits.get() == numAssignedSplits,
+                    Duration.ofSeconds(30),
+                    "The fetcher should have registered the first splits.");
+
+            // Request to resume the first splits for as long as the fetcher thread is busy
+            // registering the other splits.
+            fetcherManager.addSplits(createSplits("added-", numSplitsToAdd));
+            final Deadline deadline = Deadline.fromNow(Duration.ofSeconds(60));
+            long numResumeRequests = 0;
+            do {
+                // Do not spin forever if the fetcher thread failed or is stuck.
+                fetcherManager.checkErrors();
+                if (!deadline.hasTimeLeft()) {
+                    fail("The fetcher should have registered all the splits.");
+                }
+                if (numResumeRequests < maxNumResumeRequests) {
+                    fetcherManager.pauseOrResumeSplits(Collections.emptyList(), assignedSplitIds);
+                    numResumeRequests++;
+                }
+            } while (reader.numAddedSplits.get() < numAssignedSplits + numSplitsToAdd);
+
+            // The fetcher runs its tasks in order, so the pause is seen after all the resumes.
+            fetcherManager.pauseOrResumeSplits(assignedSplitIds, Collections.emptyList());
+            waitUntil(
+                    () -> reader.numPausedSplits.get() == numAssignedSplits,
+                    Duration.ofSeconds(60),
+                    "The fetcher should have processed all pause and resume requests.");
+
+            assertThat(reader.numResumedSplits.get())
+                    .as("Every resume request should reach the split reader with all the splits.")
+                    .isEqualTo(numResumeRequests * numAssignedSplits);
+        } finally {
+            fetcherManager.close(30_000L);
+        }
+    }
+
     // the final modifier is important so that '@SafeVarargs' is accepted on Java 8
     @SuppressWarnings("FinalPrivateMethod")
     @SafeVarargs
@@ -483,6 +549,12 @@ class SplitFetcherManagerTest {
         }
     }
 
+    private static List<TestingSourceSplit> createSplits(String splitIdPrefix, int numSplits) {
+        return IntStream.range(0, numSplits)
+                .mapToObj(i -> new TestingSourceSplit(splitIdPrefix + i))
+                .collect(Collectors.toList());
+    }
+
     private static void drainQueue(FutureCompletingBlockingQueue<?> queue) {
         //noinspection StatementWithEmptyBody
         while (queue.poll() != null) {}
@@ -541,6 +613,48 @@ class SplitFetcherManagerTest {
         @Override
         public void wakeUp() {
             fetchBlocker.trigger();
+        }
+
+        @Override
+        public void close() {}
+    }
+
+    /** A {@link SplitReader} that counts the splits it is asked to add, pause and resume. */
+    private static final class PauseResumeCountingReader<E>
+            implements SplitReader<E, TestingSourceSplit> {
+
+        private final AtomicLong numAddedSplits = new AtomicLong();
+        private final AtomicLong numPausedSplits = new AtomicLong();
+        private final AtomicLong numResumedSplits = new AtomicLong();
+        private final Semaphore wakeUps = new Semaphore(0);
+
+        @Override
+        public RecordsWithSplitIds<E> fetch() {
+            // Stay inside fetch() until woken up, so the fetcher does not spin on empty fetches.
+            try {
+                wakeUps.acquire();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return new RecordsBySplits<>(Collections.emptyMap(), Collections.emptySet());
+        }
+
+        @Override
+        public void handleSplitsChanges(SplitsChange<TestingSourceSplit> splitsChanges) {
+            numAddedSplits.addAndGet(splitsChanges.splits().size());
+        }
+
+        @Override
+        public void pauseOrResumeSplits(
+                Collection<TestingSourceSplit> splitsToPause,
+                Collection<TestingSourceSplit> splitsToResume) {
+            numPausedSplits.addAndGet(splitsToPause.size());
+            numResumedSplits.addAndGet(splitsToResume.size());
+        }
+
+        @Override
+        public void wakeUp() {
+            wakeUps.release();
         }
 
         @Override
