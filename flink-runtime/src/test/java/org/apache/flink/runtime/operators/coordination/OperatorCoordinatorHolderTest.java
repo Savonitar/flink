@@ -21,11 +21,14 @@ package org.apache.flink.runtime.operators.coordination;
 import org.apache.flink.api.common.JobID;
 import org.apache.flink.api.common.JobInfoImpl;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.core.execution.SavepointFormatType;
 import org.apache.flink.core.testutils.OneShotLatch;
 import org.apache.flink.runtime.checkpoint.CheckpointCoordinator;
+import org.apache.flink.runtime.checkpoint.CheckpointCoordinatorTestingUtils.CheckpointCoordinatorBuilder;
 import org.apache.flink.runtime.checkpoint.CheckpointFailureManager;
 import org.apache.flink.runtime.checkpoint.CheckpointPlanCalculatorContext;
 import org.apache.flink.runtime.checkpoint.CheckpointsCleaner;
+import org.apache.flink.runtime.checkpoint.CompletedCheckpoint;
 import org.apache.flink.runtime.checkpoint.DefaultCheckpointPlanCalculator;
 import org.apache.flink.runtime.checkpoint.NoOpCheckpointStatsTracker;
 import org.apache.flink.runtime.checkpoint.NoOpFailJobCall;
@@ -44,18 +47,23 @@ import org.apache.flink.runtime.operators.coordination.EventReceivingTasks.Event
 import org.apache.flink.runtime.scheduler.GlobalFailureHandler;
 import org.apache.flink.runtime.state.storage.JobManagerCheckpointStorage;
 import org.apache.flink.runtime.testtasks.NoOpInvokable;
+import org.apache.flink.testutils.TestingUtils;
+import org.apache.flink.testutils.executor.TestExecutorExtension;
 import org.apache.flink.util.ExceptionUtils;
 import org.apache.flink.util.FlinkException;
+import org.apache.flink.util.concurrent.ManuallyTriggeredScheduledExecutor;
 import org.apache.flink.util.concurrent.ScheduledExecutor;
 
 import org.apache.commons.collections.iterators.IteratorChain;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.GuardedBy;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.Collections;
@@ -75,6 +83,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * concurrency
  */
 class OperatorCoordinatorHolderTest {
+
+    @RegisterExtension
+    private static final TestExecutorExtension<ScheduledExecutorService> EXECUTOR_EXTENSION =
+            TestingUtils.defaultExecutorExtension();
 
     private final GlobalFailureHandler globalFailureHandler = (t) -> globalFailure = t;
     private Throwable globalFailure;
@@ -149,9 +161,114 @@ class OperatorCoordinatorHolderTest {
 
         triggerAndCompleteCheckpoint(holder, 123L);
         getCoordinator(holder).getSubtaskGateway(0).sendEvent(new TestOperatorEvent(1337));
-        holder.abortCurrentTriggering();
+        holder.abortCurrentTriggering(123L);
 
         assertThat(tasks.getSentEventsForSubtask(0)).containsExactly(new TestOperatorEvent(1337));
+    }
+
+    /**
+     * Triggering a checkpoint can fail before the coordinator is asked to checkpoint, for example
+     * if the target location of a savepoint cannot be created. This must not release the events
+     * that are blocked for an earlier checkpoint that is still in progress.
+     */
+    @Test
+    void abortedTriggeringDoesNotReleaseEventsBlockedForOtherCheckpoint() throws Exception {
+        final EventReceivingTasks tasks = EventReceivingTasks.createForRunningTasks();
+        final OperatorCoordinatorHolder holder =
+                createCoordinatorHolder(tasks, TestingOperatorCoordinator::new);
+
+        triggerAndCompleteCheckpoint(holder, 1L);
+        getCoordinator(holder).getSubtaskGateway(0).sendEvent(new TestOperatorEvent(1337));
+
+        // the coordinator has never been asked to take checkpoint 2
+        holder.abortCurrentTriggering(2L);
+
+        assertThat(tasks.getNumberOfSentEvents()).isZero();
+
+        holder.handleEventFromOperator(0, 0, new AcknowledgeCheckpointEvent(1L));
+
+        assertThat(tasks.getSentEventsForSubtask(0)).containsExactly(new TestOperatorEvent(1337));
+    }
+
+    /**
+     * If the gateways have already been opened for the checkpoint whose triggering failed, for
+     * example by {@link OperatorCoordinatorHolder#notifyCheckpointAborted(long)}, the failure of
+     * the triggering must not open the gateways for an earlier checkpoint.
+     */
+    @Test
+    void abortedTriggeringOfAbortedCheckpointDoesNotReleaseEventsBlockedForOtherCheckpoint()
+            throws Exception {
+        final EventReceivingTasks tasks = EventReceivingTasks.createForRunningTasks();
+        final OperatorCoordinatorHolder holder =
+                createCoordinatorHolder(tasks, TestingOperatorCoordinator::new);
+
+        triggerAndCompleteCheckpoint(holder, 1L);
+        getCoordinator(holder).getSubtaskGateway(0).sendEvent(new TestOperatorEvent(1));
+
+        triggerAndCompleteCheckpoint(holder, 2L);
+        getCoordinator(holder).getSubtaskGateway(0).sendEvent(new TestOperatorEvent(2));
+
+        holder.notifyCheckpointAborted(2L);
+        holder.abortCurrentTriggering(2L);
+
+        assertThat(tasks.getNumberOfSentEvents()).isZero();
+
+        holder.handleEventFromOperator(0, 0, new AcknowledgeCheckpointEvent(1L));
+
+        assertThat(tasks.getSentEventsForSubtask(0))
+                .containsExactly(new TestOperatorEvent(1), new TestOperatorEvent(2));
+    }
+
+    /**
+     * Runs a {@link CheckpointCoordinator} against the holder: while a checkpoint is in progress, a
+     * savepoint is triggered and fails before it gets a checkpoint ID. The events that are blocked
+     * for the checkpoint in progress must stay blocked until the subtask has acknowledged it.
+     */
+    @Test
+    void failedTriggerOfSavepointDoesNotReleaseEventsBlockedForPendingCheckpoint()
+            throws Exception {
+        final EventReceivingTasks tasks = EventReceivingTasks.createForRunningTasks();
+        final OperatorCoordinatorHolder holder =
+                createCoordinatorHolder(tasks, TestingOperatorCoordinator::new);
+
+        final ManuallyTriggeredScheduledExecutor timer = new ManuallyTriggeredScheduledExecutor();
+        final CheckpointCoordinator checkpointCoordinator =
+                new CheckpointCoordinatorBuilder()
+                        .setCoordinatorsToCheckpoint(Collections.singleton(holder))
+                        .setCheckpointIDCounter(new FailingAfterFirstCheckpointIDCounter())
+                        .setTimer(timer)
+                        .build(EXECUTOR_EXTENSION.getExecutor());
+        try {
+            // checkpoint 1 stays in progress, because the task does not acknowledge it
+            final CompletableFuture<CompletedCheckpoint> checkpointFuture =
+                    checkpointCoordinator.triggerCheckpoint(false);
+            timer.triggerAll();
+            getCoordinator(holder).getLastTriggeredCheckpoint().complete(new byte[0]);
+            timer.triggerAll();
+            assertThat(checkpointCoordinator.isTriggering()).isFalse();
+            assertThat(checkpointCoordinator.getNumberOfPendingCheckpoints()).isOne();
+
+            getCoordinator(holder).getSubtaskGateway(0).sendEvent(new TestOperatorEvent(1337));
+            assertThat(tasks.getNumberOfSentEvents()).isZero();
+
+            // a savepoint is not held back by the checkpoint in progress
+            final CompletableFuture<CompletedCheckpoint> savepointFuture =
+                    checkpointCoordinator.triggerSavepoint(
+                            "savepoint-target", SavepointFormatType.CANONICAL);
+            timer.triggerAll();
+
+            assertThat(savepointFuture).isCompletedExceptionally();
+            assertThat(checkpointFuture).isNotDone();
+            assertThat(checkpointCoordinator.isTriggering()).isFalse();
+            assertThat(tasks.getNumberOfSentEvents()).isZero();
+
+            holder.handleEventFromOperator(0, 0, new AcknowledgeCheckpointEvent(1L));
+
+            assertThat(tasks.getSentEventsForSubtask(0))
+                    .containsExactly(new TestOperatorEvent(1337));
+        } finally {
+            checkpointCoordinator.shutdown();
+        }
     }
 
     @Test
@@ -191,7 +308,7 @@ class OperatorCoordinatorHolderTest {
 
         final CompletableFuture<byte[]> future1 =
                 getCoordinator(holder).getLastTriggeredCheckpoint();
-        holder.abortCurrentTriggering();
+        holder.abortCurrentTriggering(1000L);
 
         triggerAndCompleteCheckpoint(holder, 1010L);
         holder.handleEventFromOperator(0, 0, new AcknowledgeCheckpointEvent(1010L));
@@ -244,7 +361,7 @@ class OperatorCoordinatorHolderTest {
 
         triggerAndCompleteCheckpoint(holder, 22L);
         getCoordinator(holder).getSubtaskGateway(0).sendEvent(new TestOperatorEvent(1));
-        holder.abortCurrentTriggering();
+        holder.abortCurrentTriggering(22L);
 
         getCoordinator(holder).getSubtaskGateway(0).sendEvent(new TestOperatorEvent(2));
 
@@ -828,5 +945,21 @@ class OperatorCoordinatorHolderTest {
         }
 
         protected abstract void step() throws Exception;
+    }
+
+    /** Hands out one checkpoint ID and fails every later request for an ID. */
+    private static final class FailingAfterFirstCheckpointIDCounter
+            extends StandaloneCheckpointIDCounter {
+
+        private boolean firstIdHandedOut;
+
+        @Override
+        public long getAndIncrement() throws Exception {
+            if (firstIdHandedOut) {
+                throw new IOException("Cannot get a checkpoint ID");
+            }
+            firstIdHandedOut = true;
+            return super.getAndIncrement();
+        }
     }
 }

@@ -35,7 +35,13 @@ public interface OperatorCoordinatorCheckpointContext extends OperatorInfo, Chec
     void checkpointCoordinator(long checkpointId, CompletableFuture<byte[]> result)
             throws Exception;
 
-    void abortCurrentTriggering();
+    /**
+     * Called when triggering the checkpoint with the given ID has failed, to release what {@link
+     * #checkpointCoordinator(long, CompletableFuture)} has set up for that checkpoint. This must
+     * not affect any other checkpoint that is still in progress, and it must tolerate a checkpoint
+     * ID for which {@link #checkpointCoordinator(long, CompletableFuture)} has never been called.
+     */
+    void abortCurrentTriggering(long checkpointId);
 
     /**
      * We override the method here to remove the checked exception. Please check the Java docs of

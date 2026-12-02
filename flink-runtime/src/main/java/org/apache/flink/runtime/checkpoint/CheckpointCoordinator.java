@@ -1048,8 +1048,14 @@ public class CheckpointCoordinator {
             // beautify the stack trace a bit
             throwable = ExceptionUtils.stripCompletionException(throwable);
 
-            coordinatorsToCheckpoint.forEach(
-                    OperatorCoordinatorCheckpointContext::abortCurrentTriggering);
+            if (checkpoint != null) {
+                // A request that failed before its pending checkpoint was created has not
+                // reached any coordinator, so there is nothing to abort for it. Other
+                // checkpoints that are still in progress must not be touched.
+                final long checkpointId = checkpoint.getCheckpointID();
+                coordinatorsToCheckpoint.forEach(
+                        coordinator -> coordinator.abortCurrentTriggering(checkpointId));
+            }
 
             final CheckpointException cause =
                     getCheckpointException(

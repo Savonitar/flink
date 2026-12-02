@@ -3914,7 +3914,7 @@ class CheckpointCoordinatorTest {
                                     notificationSequence.add(trigger + id);
                                     future.complete(new byte[0]);
                                 })
-                        .setOnCallingAbortCurrentTriggering(() -> notificationSequence.add(abort))
+                        .setOnCallingAbortCurrentTriggering(id -> notificationSequence.add(abort))
                         .build();
 
         CheckpointCoordinator checkpointCoordinator =
@@ -3953,6 +3953,112 @@ class CheckpointCoordinatorTest {
                                     || notificationSequence.indexOf(trigger + "1")
                                             < notificationSequence.indexOf(abort))
                     .isTrue();
+        } finally {
+            checkpointCoordinator.shutdown();
+        }
+    }
+
+    /**
+     * A failed trigger must abort the coordinator checkpoint of the failed checkpoint only. Other
+     * checkpoints can still be in progress, and the coordinators hold back events for them.
+     */
+    @Test
+    void testTriggerFailureAbortsCoordinatorTriggeringOfFailedCheckpointOnly() throws Exception {
+        ExecutionGraph graph =
+                new CheckpointCoordinatorTestingUtils.CheckpointExecutionGraphBuilder()
+                        .addJobVertex(new JobVertexID())
+                        .build(EXECUTOR_RESOURCE.getExecutor());
+
+        final List<Long> triggeredCheckpoints = new ArrayList<>();
+        final List<Long> abortedTriggerings = new ArrayList<>();
+        CheckpointCoordinatorTestingUtils.MockOperatorCoordinatorCheckpointContext context =
+                new CheckpointCoordinatorTestingUtils
+                                .MockOperatorCheckpointCoordinatorContextBuilder()
+                        .setOperatorID(new OperatorID())
+                        .setOnCallingCheckpointCoordinator(
+                                (id, future) -> {
+                                    triggeredCheckpoints.add(id);
+                                    future.complete(new byte[0]);
+                                })
+                        .setOnCallingAbortCurrentTriggering(abortedTriggerings::add)
+                        .build();
+
+        CheckpointCoordinator checkpointCoordinator =
+                new CheckpointCoordinatorBuilder()
+                        .setCheckpointStorage(new SavepointIOExceptionCheckpointStorage())
+                        .setIoExecutor(manuallyTriggeredScheduledExecutor)
+                        .setTimer(manuallyTriggeredScheduledExecutor)
+                        .setCoordinatorsToCheckpoint(Collections.singleton(context))
+                        .build(graph);
+        try {
+            // checkpoint 1 stays in progress, because the task does not acknowledge it
+            final CompletableFuture<CompletedCheckpoint> checkpointFuture =
+                    checkpointCoordinator.triggerCheckpoint(false);
+            manuallyTriggeredScheduledExecutor.triggerAll();
+            assertThat(checkpointCoordinator.isTriggering()).isFalse();
+            assertThat(checkpointCoordinator.getNumberOfPendingCheckpoints()).isOne();
+
+            // the savepoint gets checkpoint ID 2 and fails when its location is initialized,
+            // which is before the coordinators are asked to checkpoint
+            final CompletableFuture<CompletedCheckpoint> savepointFuture =
+                    checkpointCoordinator.triggerSavepoint(
+                            "savepoint-target", SavepointFormatType.CANONICAL);
+            manuallyTriggeredScheduledExecutor.triggerAll();
+
+            assertThat(savepointFuture).isCompletedExceptionally();
+            assertThat(checkpointFuture).isNotDone();
+            assertThat(checkpointCoordinator.getNumberOfPendingCheckpoints()).isOne();
+            assertThat(triggeredCheckpoints).containsExactly(1L);
+            assertThat(abortedTriggerings).containsExactly(2L);
+        } finally {
+            checkpointCoordinator.shutdown();
+        }
+    }
+
+    /**
+     * A trigger request that fails before its pending checkpoint is created has not reached the
+     * coordinators, so there is no coordinator checkpoint to abort.
+     */
+    @Test
+    void testTriggerFailureWithoutPendingCheckpointDoesNotAbortCoordinatorTriggering()
+            throws Exception {
+        ExecutionGraph graph =
+                new CheckpointCoordinatorTestingUtils.CheckpointExecutionGraphBuilder()
+                        .addJobVertex(new JobVertexID())
+                        .build(EXECUTOR_RESOURCE.getExecutor());
+
+        final List<Long> triggeredCheckpoints = new ArrayList<>();
+        final List<Long> abortedTriggerings = new ArrayList<>();
+        CheckpointCoordinatorTestingUtils.MockOperatorCoordinatorCheckpointContext context =
+                new CheckpointCoordinatorTestingUtils
+                                .MockOperatorCheckpointCoordinatorContextBuilder()
+                        .setOperatorID(new OperatorID())
+                        .setOnCallingCheckpointCoordinator(
+                                (id, future) -> {
+                                    triggeredCheckpoints.add(id);
+                                    future.complete(new byte[0]);
+                                })
+                        .setOnCallingAbortCurrentTriggering(abortedTriggerings::add)
+                        .build();
+
+        IOExceptionCheckpointIDCounter testingCounter = new IOExceptionCheckpointIDCounter();
+        CheckpointCoordinator checkpointCoordinator =
+                new CheckpointCoordinatorBuilder()
+                        .setCheckpointIDCounter(testingCounter)
+                        .setIoExecutor(manuallyTriggeredScheduledExecutor)
+                        .setTimer(manuallyTriggeredScheduledExecutor)
+                        .setCoordinatorsToCheckpoint(Collections.singleton(context))
+                        .build(graph);
+        testingCounter.setOwner(checkpointCoordinator);
+        try {
+            final CompletableFuture<CompletedCheckpoint> checkpointFuture =
+                    checkpointCoordinator.triggerCheckpoint(false);
+            manuallyTriggeredScheduledExecutor.triggerAll();
+
+            assertThat(checkpointFuture).isCompletedExceptionally();
+            assertThat(checkpointCoordinator.isTriggering()).isFalse();
+            assertThat(triggeredCheckpoints).isEmpty();
+            assertThat(abortedTriggerings).isEmpty();
         } finally {
             checkpointCoordinator.shutdown();
         }
@@ -4330,6 +4436,20 @@ class CheckpointCoordinatorTest {
             return new MemoryBackendCheckpointStorageAccess(jobId, null, null, true, 100) {
                 @Override
                 public CheckpointStorageLocation initializeLocationForCheckpoint(long checkpointId)
+                        throws IOException {
+                    throw new IOException("disk is error!");
+                }
+            };
+        }
+    }
+
+    private static class SavepointIOExceptionCheckpointStorage extends JobManagerCheckpointStorage {
+        @Override
+        public CheckpointStorageAccess createCheckpointStorage(JobID jobId) throws IOException {
+            return new MemoryBackendCheckpointStorageAccess(jobId, null, null, true, 100) {
+                @Override
+                public CheckpointStorageLocation initializeLocationForSavepoint(
+                        long checkpointId, @Nullable String externalLocationPointer)
                         throws IOException {
                     throw new IOException("disk is error!");
                 }
