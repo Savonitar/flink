@@ -333,6 +333,77 @@ class OperatorCoordinatorSchedulerTest {
     }
 
     @Test
+    void testSavepointRestoresCoordinatorWithUserDefinedOperatorId() throws Exception {
+        final byte[] testCoordinatorState = new byte[123];
+        new Random().nextBytes(testCoordinatorState);
+
+        // the coordinator is created with the generated operator ID, while the savepoint holds
+        // its state under the operator ID that the job declares as user-defined (uid hash)
+        final OperatorID userDefinedOperatorId = new OperatorID();
+        final DefaultScheduler scheduler =
+                createSchedulerWithRestoredSavepoint(
+                        OperatorIDPair.of(
+                                testOperatorId,
+                                userDefinedOperatorId,
+                                "operatorName",
+                                "operatorUid"),
+                        userDefinedOperatorId,
+                        testCoordinatorState);
+        final TestingOperatorCoordinator coordinator = getCoordinator(scheduler);
+
+        final byte[] restoredState = coordinator.getLastRestoredCheckpointState();
+        assertThat(restoredState).containsExactly(testCoordinatorState);
+    }
+
+    @Test
+    void testSavepointRestoresCoordinatorWhenUserDefinedOperatorIdHasNoState() throws Exception {
+        final byte[] testCoordinatorState = new byte[123];
+        new Random().nextBytes(testCoordinatorState);
+
+        final DefaultScheduler scheduler =
+                createSchedulerWithRestoredSavepoint(
+                        OperatorIDPair.of(
+                                testOperatorId, new OperatorID(), "operatorName", "operatorUid"),
+                        testOperatorId,
+                        testCoordinatorState);
+        final TestingOperatorCoordinator coordinator = getCoordinator(scheduler);
+
+        final byte[] restoredState = coordinator.getLastRestoredCheckpointState();
+        assertThat(restoredState).containsExactly(testCoordinatorState);
+    }
+
+    @Test
+    void testGlobalFailureAfterSavepointRestoreWithUserDefinedOperatorId() throws Exception {
+        final byte[] savepointCoordinatorState = new byte[123];
+        new Random().nextBytes(savepointCoordinatorState);
+
+        final OperatorID userDefinedOperatorId = new OperatorID();
+        final DefaultScheduler scheduler =
+                createSchedulerWithRestoredSavepoint(
+                        OperatorIDPair.of(
+                                testOperatorId,
+                                userDefinedOperatorId,
+                                "operatorName",
+                                "operatorUid"),
+                        userDefinedOperatorId,
+                        savepointCoordinatorState);
+        final TestingOperatorCoordinator coordinator = getCoordinator(scheduler);
+        setAllTasksToRunning(scheduler);
+
+        // the savepoint is still the latest checkpoint
+        failGlobalAndRestart(scheduler, new TestException());
+        assertThat(coordinator.getLastRestoredCheckpointState())
+                .containsExactly(savepointCoordinatorState);
+
+        // checkpoints of the restored job hold the state under the generated operator ID
+        final byte[] checkpointCoordinatorState = new byte[] {7, 11, 3, 5};
+        takeCompleteCheckpoint(scheduler, coordinator, checkpointCoordinatorState);
+        failGlobalAndRestart(scheduler, new TestException());
+        assertThat(coordinator.getLastRestoredCheckpointState())
+                .containsExactly(checkpointCoordinatorState);
+    }
+
+    @Test
     void testGlobalFailureResetsToCheckpoint() throws Exception {
         final DefaultScheduler scheduler = createSchedulerAndDeployTasks();
         final TestingOperatorCoordinator coordinator = getCoordinator(scheduler);
@@ -654,8 +725,15 @@ class OperatorCoordinatorSchedulerTest {
 
     private DefaultScheduler createSchedulerWithRestoredSavepoint(byte[] coordinatorState)
             throws Exception {
+        return createSchedulerWithRestoredSavepoint(
+                operatorIdsWithUserDefinedId(testOperatorId), testOperatorId, coordinatorState);
+    }
+
+    private DefaultScheduler createSchedulerWithRestoredSavepoint(
+            OperatorIDPair operatorIds, OperatorID savepointOperatorId, byte[] coordinatorState)
+            throws Exception {
         final byte[] savepointMetadata =
-                serializeAsCheckpointMetadata(testOperatorId, coordinatorState);
+                serializeAsCheckpointMetadata(savepointOperatorId, coordinatorState);
         final String savepointPointer = "testingSavepointPointer";
 
         final TestingCheckpointStorageAccessCoordinatorView storage =
@@ -673,6 +751,7 @@ class OperatorCoordinatorSchedulerTest {
         final DefaultScheduler scheduler =
                 setupTestJobAndScheduler(
                         new TestingOperatorCoordinator.Provider(testOperatorId),
+                        operatorIds,
                         null,
                         savepointConfigurer,
                         false);
@@ -692,10 +771,27 @@ class OperatorCoordinatorSchedulerTest {
             @Nullable Consumer<JobGraph> jobGraphPreProcessing,
             boolean restartAllOnFailover)
             throws Exception {
+        return setupTestJobAndScheduler(
+                provider,
+                operatorIdsWithUserDefinedId(provider.getOperatorId()),
+                taskExecutorOperatorEventGateway,
+                jobGraphPreProcessing,
+                restartAllOnFailover);
+    }
 
-        final OperatorIDPair opIds =
-                OperatorIDPair.of(
-                        new OperatorID(), provider.getOperatorId(), "operatorName", "operatorUid");
+    private static OperatorIDPair operatorIdsWithUserDefinedId(OperatorID userDefinedOperatorId) {
+        return OperatorIDPair.of(
+                new OperatorID(), userDefinedOperatorId, "operatorName", "operatorUid");
+    }
+
+    private DefaultScheduler setupTestJobAndScheduler(
+            OperatorCoordinator.Provider provider,
+            OperatorIDPair opIds,
+            @Nullable TaskExecutorOperatorEventGateway taskExecutorOperatorEventGateway,
+            @Nullable Consumer<JobGraph> jobGraphPreProcessing,
+            boolean restartAllOnFailover)
+            throws Exception {
+
         final JobVertex vertex =
                 new JobVertex(
                         "Vertex with OperatorCoordinator",
@@ -779,6 +875,10 @@ class OperatorCoordinatorSchedulerTest {
 
     private void scheduleAllTasksToRunning(DefaultScheduler scheduler) {
         scheduler.startScheduling();
+        setAllTasksToRunning(scheduler);
+    }
+
+    private void setAllTasksToRunning(DefaultScheduler scheduler) {
         executor.triggerAll();
         executor.triggerScheduledTasks();
         SchedulerTestingUtils.setAllExecutionsToRunning(scheduler);

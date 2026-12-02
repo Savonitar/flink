@@ -24,6 +24,7 @@ import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.configuration.CheckpointingOptions;
 import org.apache.flink.core.execution.CheckpointType;
 import org.apache.flink.core.execution.SavepointFormatType;
+import org.apache.flink.runtime.OperatorIDPair;
 import org.apache.flink.runtime.checkpoint.FinishedTaskStateProvider.PartialFinishingNotSupportedByStateException;
 import org.apache.flink.runtime.checkpoint.hooks.MasterHooks;
 import org.apache.flink.runtime.executiongraph.Execution;
@@ -1790,7 +1791,7 @@ public class CheckpointCoordinator {
                     // even if there was no checkpoint to recover from, yet
                     LOG.info("Resetting the Operator Coordinators to an empty state.");
                     restoreStateToCoordinators(
-                            OperatorCoordinator.NO_CHECKPOINT, Collections.emptyMap());
+                            OperatorCoordinator.NO_CHECKPOINT, Collections.emptyMap(), tasks);
                 }
 
                 return OptionalLong.empty();
@@ -1839,7 +1840,7 @@ public class CheckpointCoordinator {
                     LOG);
 
             if (operatorCoordinatorRestoreBehavior != OperatorCoordinatorRestoreBehavior.SKIP) {
-                restoreStateToCoordinators(latest.getCheckpointID(), operatorStates);
+                restoreStateToCoordinators(latest.getCheckpointID(), operatorStates, tasks);
             }
 
             return OptionalLong.of(latest.getCheckpointID());
@@ -2148,11 +2149,33 @@ public class CheckpointCoordinator {
     }
 
     private void restoreStateToCoordinators(
-            final long checkpointId, final Map<OperatorID, OperatorState> operatorStates)
+            final long checkpointId,
+            final Map<OperatorID, OperatorState> operatorStates,
+            final Set<ExecutionJobVertex> tasks)
             throws Exception {
 
+        // Coordinators are registered under the generated operator ID. Like the subtask state
+        // (see StateAssignmentOperation), their state is taken from the user-defined operator ID
+        // if the checkpoint has state under that ID.
+        final Map<OperatorID, OperatorID> userDefinedOperatorIds = new HashMap<>();
+        for (ExecutionJobVertex task : tasks) {
+            for (OperatorIDPair operatorIdPair : task.getOperatorIDs()) {
+                operatorIdPair
+                        .getUserDefinedOperatorID()
+                        .ifPresent(
+                                userDefinedOperatorId ->
+                                        userDefinedOperatorIds.put(
+                                                operatorIdPair.getGeneratedOperatorID(),
+                                                userDefinedOperatorId));
+            }
+        }
+
         for (OperatorCoordinatorCheckpointContext coordContext : coordinatorsToCheckpoint) {
-            final OperatorState state = operatorStates.get(coordContext.operatorId());
+            final OperatorID operatorId =
+                    Optional.ofNullable(userDefinedOperatorIds.get(coordContext.operatorId()))
+                            .filter(operatorStates::containsKey)
+                            .orElse(coordContext.operatorId());
+            final OperatorState state = operatorStates.get(operatorId);
             final ByteStreamStateHandle coordinatorState =
                     state == null ? null : state.getCoordinatorState();
             final byte[] bytes = coordinatorState == null ? null : coordinatorState.getData();
